@@ -6,9 +6,11 @@ reference numbers ROOT printed.
 """
 
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
+from pyrandom.contraction import CONTRACTS
 
 from pyspectrum.fit import PeakSetup, fit
 from pyspectrum.fitengine import FitSettings
@@ -65,3 +67,37 @@ def test_each_way_of_fitting_finds_what_root_finds(label):
     result = fit(spectrum(background), setup_for(background, tails, fixmode), settings, stiefel)
     assert found(result) == roots(expected, rel=tolerance)
 
+
+def two_peaks() -> np.ndarray:
+    """Sixty whole counts, as the macro on arm64 made them."""
+    channels = np.arange(60)
+    return np.array([
+        int(1 + 90 * math.exp(-(((i - 20.3) / 4.4) ** 2))
+            + 50 * math.exp(-(((i - 37.8) / 4.4) ** 2)) + i % 5)
+        for i in channels.tolist()
+    ], dtype=np.float64)  # fmt: skip
+
+
+def fused_references() -> list[str]:
+    path = Path(__file__).parent / "data" / "spectrum-fit-arm64-6.40.txt"
+    return [line for line in path.read_text().splitlines() if not line.startswith("#")]
+
+
+@pytest.mark.skipif(not CONTRACTS, reason="ROOT's numbers from a processor that fuses a*b+c")
+@pytest.mark.parametrize("line", fused_references(), ids=lambda line: line.split()[0])
+def test_where_multiply_adds_are_fused_every_fit_is_roots_to_the_bit(line):
+    """The normal equations of these fits are so near singular that one rounding too many in a
+    sum of products moves the answer in its third digit."""
+    case, *numbers = line.split()
+    statistic, optim, taylor, power, stiefel = (int(digit) for digit in case)
+    setup = PeakSetup([21.0, 37.0], [80.0, 60.0], [False] * 2, [False] * 2)
+    setup.init.update(sigma=4.0, t=0.05, b=2.0, s=0.01, a0=1.0, a1=0.01, a2=0.0001)
+    setup.fixed = dict.fromkeys(setup.fixed, False)
+    settings = FitSettings(0, 59, 7, 0.5, statistic, optim, power, taylor)
+    result = fit(two_peaks(), setup, settings, bool(stiefel))
+    values, errors = result.values, result.errors
+    assert [
+        result.chi, values["sigma"][0], errors["sigma"][0], values["pos"][0], errors["pos"][1],
+        values["amp"][1], errors["amp"][0], values["area"][0], errors["area"][1],
+        values["a0"][0], result.spectrum[30],
+    ] == [float(number) for number in numbers]  # fmt: skip

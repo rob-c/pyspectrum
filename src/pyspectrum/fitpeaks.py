@@ -16,6 +16,9 @@ from typing import Any as Any
 
 import numpy as np
 from pyrandom import libm as libm
+from pyrandom.contraction import fmuladd as fmuladd
+
+from .sums import fused_sum as fused_sum
 
 __all__ = [
     "area", "deramp", "derb", "derderi0", "derdersigma", "deri0", "derpa", "ders",
@@ -44,17 +47,18 @@ def _exp_below(w: Array) -> Array:
 def erfc(x: Array) -> Array:
     """``TSpectrumFit::Erfc``: Morhac's approximation to the complementary error function."""
     a = np.abs(x)
-    t = 1.0 / (1.0 + DAP * a)
-    c = (_exp_below(a * a) * t) * (DA1 + t * (DA2 + t * DA3))
+    t = 1.0 / fmuladd(DAP, a, 1.0)
+    c = (_exp_below(a * a) * t) * fmuladd(t, fmuladd(t, DA3, DA2), DA1)
     return np.where(x < 0, 1.0 - c, c)
 
 
 def derfc(x: Array) -> Array:
     """``TSpectrumFit::Derfc``: the derivative of :func:`erfc`, as ROOT writes it."""
     a = np.abs(x)
-    t = 1.0 / (1.0 + DAP * a)
+    t = 1.0 / fmuladd(DAP, a, 1.0)
     c = ((((-1.0) * DAP) * _exp_below(a * a)) * t) * t
-    return c * (DA1 + t * (2.0 * DA2 + (t * 3.0) * DA3)) - (2.0 * a) * erfc(a)
+    inner = fmuladd(t, 2.0 * DA2 + (t * 3.0) * DA3, DA1)
+    return fmuladd(c, inner, -((2.0 * a) * erfc(a)))
 
 
 def peaksum(terms: Array) -> Array:
@@ -107,7 +111,7 @@ def shape(i: Array, amp: Array, pos: Array, sigma: float, t: float, s: float, b:
     else:
         r = r + 0.0
     a0, a1, a2 = background
-    return ((peaksum(_column(amp) * r) + a0) + a1 * i) + (a2 * i) * i
+    return fmuladd(a2 * i, i, fmuladd(a1, i, fused_sum(_column(amp), r) + a0))
 
 
 def deramp(i: Array, pos: Array, sigma: float, t: float, s: float, b: float) -> Array:
@@ -158,7 +162,7 @@ def deri0(i: Array, amp: Array, pos: Array, sigma: float, t: float, s: float, b:
 def derderi0(i: Array, amp: Array, pos: Array, sigma: float) -> Array:
     """``TSpectrumFit::Derderi0``: the second derivative by each peak's position."""
     p = _offsets(i, pos, sigma)
-    r1 = (_gauss(p) * ((4 * p) * p - 2)) / (sigma * sigma)
+    r1 = (_gauss(p) * (fmuladd(4 * p, p, -2.0))) / (sigma * sigma)
     return _column(amp) * (r1 + 0.0)
 
 
@@ -166,26 +170,26 @@ def dersigma(i: Array, amp: Array, pos: Array, sigma: float, t: float, s: float,
     """``TSpectrumFit::Dersigma``: the derivative by the peaks' common sigma."""
     p = _offsets(i, pos, sigma)
     r1 = _near(p, (((2.0 * p) * p) * _gauss(p)) / sigma)
-    return peaksum(_column(amp) * _added(r1, _tails(p, sigma, t, s, b, p)))
+    return fused_sum(_column(amp), _added(r1, _tails(p, sigma, t, s, b, p)))
 
 
 def derdersigma(i: Array, amp: Array, pos: Array, sigma: float) -> Array:
     """``TSpectrumFit::Derdersigma``: the second derivative by sigma."""
     p = _offsets(i, pos, sigma)
-    r1 = _near(p, (((_gauss(p) * p) * p) * ((4.0 * p) * p - 6)) / (sigma * sigma))
-    return peaksum(_column(amp) * (r1 + 0.0))
+    r1 = _near(p, (((_gauss(p) * p) * p) * fmuladd(4.0 * p, p, -6.0)) / (sigma * sigma))
+    return fused_sum(_column(amp), r1 + 0.0)
 
 
 def dert(i: Array, amp: Array, pos: Array, sigma: float, b: float) -> Array:
     """``TSpectrumFit::Dert``: the derivative by the tails' amplitude ``t``."""
     p = _offsets(i, pos, sigma)
     r1 = _tail_exp(p, b) * erfc(p + 1.0 / (2.0 * b))
-    return peaksum(_column(amp) * r1) / 2.0
+    return fused_sum(_column(amp), r1) / 2.0
 
 
 def ders(i: Array, amp: Array, pos: Array, sigma: float) -> Array:
     """``TSpectrumFit::Ders``: the derivative by the steps' amplitude ``s``."""
-    return peaksum(_column(amp) * erfc(_offsets(i, pos, sigma))) / 2.0
+    return fused_sum(_column(amp), erfc(_offsets(i, pos, sigma))) / 2.0
 
 
 def derb(i: Array, amp: Array, pos: Array, sigma: float, t: float, b: float) -> Array:
@@ -198,7 +202,7 @@ def derb(i: Array, amp: Array, pos: Array, sigma: float, t: float, b: float) -> 
         r1 = p * erfc(c) + derfc(c) / 2.0
         with np.errstate(over="ignore"):
             grown = r1 * libm.exp(np.where(e > EXP_LIMIT, float(EXP_LIMIT), e))
-        r = peaksum(_column(amp) * np.where(e < -EXP_LIMIT, 0.0, grown))
+        r = fused_sum(_column(amp), np.where(e < -EXP_LIMIT, 0.0, grown))
     return ((-r) * t) / ((2.0 * b) * b)
 
 
@@ -228,7 +232,7 @@ def area(a: float, sigma: float, t: float, b: float) -> float:
     """``TSpectrumFit::Area``: a peak's area, its tail's included."""
     r = _tail_area(b) if b != 0 else -0.0
     if abs(r) < EXP_LIMIT:
-        return (a * sigma) * (ODM_PI + (t * b) * float(libm.exp(r)))
+        return (a * sigma) * fmuladd(t * b, float(libm.exp(r)), ODM_PI)
     return (a * sigma) * ODM_PI
 
 
@@ -236,5 +240,5 @@ def derpa(sigma: float, t: float, b: float) -> float:
     """``TSpectrumFit::Derpa``: the derivative of a peak's area by its amplitude."""
     r = _tail_area(b)
     if abs(r) < EXP_LIMIT:
-        return sigma * (ODM_PI + (t * b) * float(libm.exp(r)))
+        return sigma * fmuladd(t * b, float(libm.exp(r)), ODM_PI)
     return sigma * ODM_PI

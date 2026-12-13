@@ -24,8 +24,10 @@ from typing import Protocol as Protocol
 
 import numpy as np
 from pyrandom import libm as libm
+from pyrandom.contraction import fmuladd as fmuladd
 
 from .fitpeaks import ourpowl as ourpowl
+from .sums import fused_sum as fused_sum
 
 __all__ = ["FitSettings", "Fitted", "Model", "run"]
 
@@ -111,15 +113,15 @@ def _total(terms: Array) -> float:
     return float(np.cumsum(terms)[-1]) if len(terms) else 0.0
 
 
-def _totals(rows: Array) -> Array:
-    """:func:`_total` of each row."""
-    return np.cumsum(rows, axis=1)[:, -1]
+def _fused_totals(heads: Array, lasts: Array) -> Array:
+    """``total += head * last`` along each row."""
+    return fused_sum(*(held.T for held in np.broadcast_arrays(heads, lasts)))
 
 
 def _log_terms(y: Array, f: Array) -> Array:
     """The log-likelihood's ``y*log(f) - f``, where ``f > 0.00001``."""
     ok = f > 0.00001
-    return np.where(ok, y * libm.log(np.where(ok, f, 1.0)) - f, 0.0)
+    return np.where(ok, fmuladd(y, libm.log(np.where(ok, f, 1.0)), -f), 0.0)
 
 
 def _chi_terms(y: Array, f: Array, weights: Array) -> Array:
@@ -198,12 +200,12 @@ def _taylor(model: Model, a: Array, y: Array, f: Array, ywm: Array, state: _Stat
 def _moments(a: Array, c: Array, y: Array, f: Array, ywm: Array, statistic: int) -> Array:
     """The AWMI gradient ``der`` and curvature ``temp`` of every parameter, summed over channels."""
     if statistic == CHI_FUNC_VALUES:
-        der = ((a * (y * y - f * f)) / (ywm * ywm)) * c
-        temp = (((a * a) * (4 * y - 2 * f)) / (ywm * ywm)) * c
+        der = (a * fmuladd(y, y, -(f * f))) / (ywm * ywm)
+        temp = ((a * a) * (4 * y - 2 * f)) / (ywm * ywm)
     else:
-        der = ((a * (y - f)) / ywm) * c
-        temp = ((a * a) / ywm) * c
-    return _totals(der), _totals(temp)
+        der = (a * (y - f)) / ywm
+        temp = (a * a) / ywm
+    return _fused_totals(der, c), _fused_totals(temp, c)
 
 
 def awmi_gradient(model: Model, y: Array, settings: FitSettings,
@@ -241,20 +243,26 @@ def _normal_matrix(a: Array, y: Array, f: Array, ywm: Array, statistic: int) -> 
     return matrix
 
 
+def _dot(heads: Array, lasts: Array) -> float:
+    """``total += head * last``, from nought, for two vectors."""
+    return float(_fused_totals(heads[None, :], lasts[None, :])[0])
+
+
 def stiefel_inversion(matrix: Array, rhs: Array) -> Array:
     """``TSpectrumFit::StiefelInversion``: conjugate gradients from 0 for ``matrix x = rhs``."""
     size = len(rhs)
     x, u = np.zeros(size), np.zeros(size)
     sk, normk_old, k = 0.0, 0.0, 0
+    ones = np.concatenate([-rhs[:, None], matrix], axis=1)
     while size:
-        r = np.cumsum(np.concatenate([-rhs[:, None], matrix * x[None, :]], axis=1), axis=1)[:, -1]
-        normk = _total(r * r)
+        r = _fused_totals(ones, np.concatenate([[1.0], x])[None, :])
+        normk = _dot(r, r)
         if k != 0:
             sk = normk / normk_old
-        u = (-r) + sk * u
-        lambdak = _total(_totals(matrix * u[None, :]) * u)
+        u = fmuladd(sk, u, -r)
+        lambdak = _dot(_fused_totals(matrix, u[None, :]), u)
         lambdak = normk / lambdak if abs(lambdak) > 1e-50 else 0.0
-        x = x + lambdak * u
+        x = fmuladd(lambdak, u, x)
         normk_old, k = normk, k + 1
         if not (k < size and abs(normk) > 1e-50):
             return x
@@ -273,10 +281,10 @@ def stiefel_gradient(model: Model, y: Array, settings: FitSettings,
     a = model.derivatives()
     matrix = _normal_matrix(a, y, f, ywm, settings.statistic)
     if settings.statistic == CHI_FUNC_VALUES:
-        b = (f * f - y * y) / (ywm * ywm)
+        b = fmuladd(f, f, -(y * y)) / (ywm * ywm)
     else:
         b = (f - y) / ywm
-    rhs = _totals(-(b[None, :] * a))
+    rhs = _fused_totals(-b[None, :], a)
     return stiefel_inversion(matrix, rhs), np.diagonal(matrix).copy(), chi
 
 
@@ -287,7 +295,7 @@ def _better(chi: float, best: float, statistic: int) -> bool:
 
 def _moved(model: Model, xk: list[float], base: list[float], scale: float, der: Array) -> None:
     """``xk = base + scale * der``, kept in bounds and made the parameters."""
-    xk[:] = [b + scale * float(d) for b, d in zip(base, der, strict=False)]
+    xk[:] = [fmuladd(scale, float(d), b) for b, d in zip(base, der, strict=False)]
     model.apply(xk)
 
 
@@ -349,8 +357,8 @@ def _error_sums(model: Model, y: Array, power: int, fitted: Fitted) -> None:
     a = model.derivatives()
     c = ourpowl(a, power - 2)
     fitted.chi_cel = _total(chi)
-    fitted.der = _totals(chi[None, :] * c).tolist()
-    fitted.temp_xk = _totals(((a * a) / yw) * c).tolist()
+    fitted.der = _fused_totals(chi[None, :], c).tolist()
+    fitted.temp_xk = _fused_totals((a * a) / yw, c).tolist()
 
 
 def run(model: Model, y: Array, settings: FitSettings, stiefel: bool) -> Fitted:
