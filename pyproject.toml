@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyspectrum"
-version = "1.0.1"
+version = "1.0.2"
 description = "Morhac's spectrum processing: SNIP backgrounds, Markov smoothing, Gold and Lucy deconvolution, peak search and fitting, and the Haar/Walsh/cosine/Fourier transforms"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,7 +21,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.22",
-    "pyrandom @ git+https://github.com/rob-c/pyrandom@v1.0.1",
+    "pyrandom @ git+https://github.com/rob-c/pyrandom@v1.1.0",
 ]
 
 [project.optional-dependencies]
